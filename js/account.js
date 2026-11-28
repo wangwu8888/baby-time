@@ -11,6 +11,9 @@ var Account = {
     if (authed && typeof SUPABASE !== 'undefined' && SUPABASE.AUTH.hasSession()) {
       // 已登录：确保 token 有效并重新绑定身份，然后进主界面
       SUPABASE.AUTH.ensure(function(err) {
+        // v128审计: 续期时网络抖动（status 0）不是掉登录，静默重试即可，
+        // 绝不能弹登录页让用户以为账号失效（这正是用户反复抱怨的现象之一）。
+        if (err === 'network') { setTimeout(function() { self.boot(); }, 2000); return; }
         if (err && !SUPABASE.AUTH.isLegacy()) { self.show(); return; }
         SUPABASE.AUTH.bindIdentity(function() { self.enterApp(); });
       });

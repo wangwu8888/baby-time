@@ -12,6 +12,8 @@ var SUPABASE = {
   AUTH: {
     _tk: null, _rt: null, _exp: 0, _uid: null,
     _ready: false, _legacy: false, _flow: null, _waiters: [], _warned: false,
+    // v128审计修复: refresh 单飞 + 网络抖动标识
+    _refreshing: false, _refreshWaiters: [], _networkFail: false,
 
     _load: function() {
       try {
@@ -35,6 +37,16 @@ var SUPABASE = {
       return !!(this._rt && this._uid);
     },
 
+    // v128修复: 会话过期时回到登录页，并给出友好提示
+    _kickToLogin: function() {
+      try {
+        if (typeof Account !== 'undefined' && Account.show) {
+          Account.show('login');
+          if (Account._err) Account._err('登录已过期，请用同一邮箱重新登录，记录不会丢失');
+        }
+      } catch (e) {}
+    },
+
     // signIn(email, pwd, cb) — 邮箱密码登录，cb(err)
     signIn: function(email, pwd, cb) {
       var self = this;
@@ -45,6 +57,7 @@ var SUPABASE = {
             self._exp = Date.now() + (data.expires_in ? data.expires_in * 1000 : 3600000);
             self._uid = (data.user && data.user.id) || self._uid;
             self._save();
+            self._sessionExpired = false;
             cb(null, data.user && data.user.email ? data.user.email : email);
           } else {
             var msg = '邮箱或密码错误';
@@ -64,6 +77,7 @@ var SUPABASE = {
             self._exp = Date.now() + (data.expires_in ? data.expires_in * 1000 : 3600000);
             self._uid = (data.user && data.user.id) || self._uid;
             self._save();
+            self._sessionExpired = false;
             cb(null, null); // 直接登录成功
           } else if (status === 200 && data && data.user && !data.access_token) {
             cb('NEED_CONFIRM'); // 需去邮箱点确认
@@ -112,10 +126,22 @@ var SUPABASE = {
       this._flow = true; this._waiters = [cb];
       var finish = function(err) {
         var ws = self._waiters; self._waiters = []; self._flow = null;
-        self._ready = true; self._legacy = !!err;
-        if (err && !self._warned) {
-          self._warned = true;
-          console.warn('[SUPABASE] 匿名登录不可用，已降级为旧模式：', err);
+        if (err === 'SESSION_EXPIRED') {
+          // v128修复: 邮箱账号会话过期——不降级为匿名（匿名 uid 与邮箱 uid 不同，
+          // 会导致 auth_links 反查落空 → 身份漂移 → 被当成全新账户）。
+          // 保持未就绪，并踢回登录页，让用户用同一邮箱重新登录认领历史。
+          self._ready = false; self._legacy = false;
+          self._kickToLogin();
+        } else if (err === 'network') {
+          // v128审计: refresh 时网络抖动（status 0）不是凭证失效，也不是降级信号。
+          // 保持未就绪、不匿名降级、不踢登录页——让下一次请求自然重试。
+          self._ready = false; self._legacy = false;
+        } else {
+          self._ready = true; self._legacy = !!err;
+          if (err && !self._warned) {
+            self._warned = true;
+            console.warn('[SUPABASE] 匿名登录不可用，已降级为旧模式：', err);
+          }
         }
         for (var i = 0; i < ws.length; i++) { try { ws[i](err || null); } catch (e) {} }
       };
@@ -142,10 +168,19 @@ var SUPABASE = {
         if (this._tk && this._exp - Date.now() > 60000) {
           this.bindIdentity(function() { finish(null); });
         } else {
-          this.refresh(function(ok) { if (ok) finish(null); else self2._signup(afterToken); });
+          this.refresh(function(ok) {
+            if (ok) finish(null);
+            else if (self2._sessionExpired) finish('SESSION_EXPIRED');
+            else if (self2._networkFail) finish('network');
+            else self2._signup(afterToken);
+          });
         }
       } else {
-        this._signup(afterToken);
+        // v128修复: 有邮箱账号但没有会话 → 要求重新登录，绝不匿名注册
+        var isEmailAcct = false;
+        try { isEmailAcct = !!localStorage.getItem('account_email'); } catch (e) {}
+        if (isEmailAcct) finish('SESSION_EXPIRED');
+        else this._signup(afterToken);
       }
     },
 
@@ -158,19 +193,58 @@ var SUPABASE = {
 
     refresh: function(cb) {
       var self = this;
+      // v128审计: refresh 单飞（single-flight）。
+      // 多条并行请求同时收到 401 时，如果各自 refresh，Supabase 的 refresh_token
+      // 轮换机制会让同一 token 只有第一次成功，其余失败甚至误判「会话过期」→ 被踢登录。
+      // 这里把所有并发调用合并为一次真实刷新，结果广播给全部等待者。
+      if (this._refreshing) { this._refreshWaiters.push(cb); return; }
       if (!this._rt) { cb(false); return; }
-      this._rawReq('POST', SUPABASE.URL + '/auth/v1/token?grant_type=refresh_token',
-        JSON.stringify({ refresh_token: this._rt }), function(status, data) {
-          if (status === 200 && data && data.access_token) {
-            self._tk = data.access_token; self._rt = data.refresh_token;
-            self._exp = Date.now() + (data.expires_in ? data.expires_in * 1000 : 3600000);
-            self._uid = (data.user && data.user.id) || self._uid;
-            self._save(); cb(true);
-          } else {
-            // refresh_token 失效 → 清掉重来（下次请求会重新匿名注册）
-            self._clear(); cb(false);
-          }
-        });
+      this._refreshing = true;
+      this._refreshWaiters = [cb];
+      this._sessionExpired = false;
+      this._networkFail = false;
+
+      function finish(ok, netFail) {
+        var ws = self._refreshWaiters;
+        self._refreshWaiters = [];
+        self._refreshing = false;
+        self._networkFail = !!netFail;
+        for (var i = 0; i < ws.length; i++) { try { ws[i](ok); } catch (e) {} }
+      }
+
+      var attempt = 0;
+      function doRefresh() {
+        self._rawReq('POST', SUPABASE.URL + '/auth/v1/token?grant_type=refresh_token',
+          JSON.stringify({ refresh_token: self._rt }), function(status, data) {
+            // 成功：轮换后的新 token 落库
+            if (status === 200 && data && data.access_token) {
+              self._tk = data.access_token; self._rt = data.refresh_token;
+              self._exp = Date.now() + (data.expires_in ? data.expires_in * 1000 : 3600000);
+              self._uid = (data.user && data.user.id) || self._uid;
+              self._save();
+              finish(true, false);
+              return;
+            }
+            // v128审计: status 0 = 网络抖动/超时（不是凭证失效）。
+            // 手机切信号、地铁隧道等场景每次 token 续期都可能遇到，绝不能因此登出。
+            // 重试 2 次；仍失败只标记 _networkFail，保留 token 与本地身份。
+            if (status === 0 && attempt < 2) {
+              attempt++;
+              setTimeout(function() { doRefresh(); }, 800);
+              return;
+            }
+            if (status === 0) { finish(false, true); return; }
+
+            // 明确的 4xx/其它：refresh_token 真失效
+            var wasEmail = false;
+            try { wasEmail = !!localStorage.getItem('account_email'); } catch (e) {}
+            self._sessionExpired = wasEmail;
+            self._tk = null; self._rt = null; self._exp = 0;
+            try { localStorage.removeItem('sb_auth'); } catch (e) {}
+            finish(false, false);
+          });
+      }
+      doRefresh();
     },
 
     // ensureLocalUid(): 本地没有身份时生成一个（新设备首次登录场景）。
@@ -227,34 +301,44 @@ var SUPABASE = {
         try { x.send(body ? JSON.stringify(body) : null); } catch (e) { done(0, null); }
       }
 
-      // v127 反查优先：同一个账号在多台设备登录，必须认领回同一个 user_id，
-      // 否则新设备会生成新身份 → 被当成第三人 / 看不到历史。
-      // 1) 先按 auth_id 反查已有映射；2) 有→直接用（不改）; 3) 没有→写入本地 clientUid（认领历史）
-      send('GET', base + '?auth_id=eq.' + encodeURIComponent(this._uid) + '&select=user_id&limit=1', null, function(st, rows) {
-        if ((st === 200 || st === 201) && rows && rows.length && rows[0].user_id) {
-          // 服务端已有映射：以服务端为准，把认领到的 user_id 写回本地
-          var bound = rows[0].user_id;
-          try { localStorage.setItem('user_id', bound); localStorage.setItem('sync_userId', bound); } catch (e) {}
-          if (typeof Sync !== 'undefined') Sync.userId = bound;
-          cb && cb(true, bound);
-          return;
-        }
-        if (!clientUid) { cb && cb(false); return; }
-        // 没有映射：写入本地身份（老设备认领历史 / 新设备首次登录）
-        send('POST', base, { auth_id: self._uid, user_id: clientUid }, function(st2) {
-          if (st2 === 200 || st2 === 201) { cb && cb(true, clientUid); return; }
-          if (st2 === 409) {
-            // 并发竞争：再反查一次，以服务端为准
-            send('GET', base + '?auth_id=eq.' + encodeURIComponent(self._uid) + '&select=user_id&limit=1', null, function(st3, r3) {
-              var bound2 = (r3 && r3.length && r3[0].user_id) || clientUid;
-              try { localStorage.setItem('user_id', bound2); localStorage.setItem('sync_userId', bound2); } catch (e) {}
-              cb && cb(st3 === 200, bound2);
-            });
+      // v128修复: 反查优先 + 网络失败保护。
+      // 关键：只有 GET 明确返回 200 且为空，才认定"没有映射"→写入本地身份。
+      // 若 GET 因网络/权限失败（status 0/401/400），绝不能当作"没有映射"去 POST，
+      // 否则会用本地随机 user_id 建新映射 → 身份漂移成全新账户。先重试，仍失败则放弃绑定。
+      var tryGet = function(attempt) {
+        send('GET', base + '?auth_id=eq.' + encodeURIComponent(self._uid) + '&select=user_id&limit=1', null, function(st, rows) {
+          if ((st === 200 || st === 201) && rows && rows.length && rows[0].user_id) {
+            // 服务端已有映射：以服务端为准，写回本地（认领历史身份）
+            var bound = rows[0].user_id;
+            try { localStorage.setItem('user_id', bound); localStorage.setItem('sync_userId', bound); } catch (e) {}
+            if (typeof Sync !== 'undefined') Sync.userId = bound;
+            cb && cb(true, bound);
             return;
           }
-          cb && cb(false);
+          if (st !== 200 && st !== 201) {
+            // 网络/权限异常：重试一次，仍失败则不建新映射，避免身份漂移
+            if (attempt < 2) { setTimeout(function() { tryGet(attempt + 1); }, 800); return; }
+            cb && cb(false);
+            return;
+          }
+          // 明确 200 且为空：确实没有映射 → 写入本地身份
+          if (!clientUid) { cb && cb(false); return; }
+          send('POST', base, { auth_id: self._uid, user_id: clientUid }, function(st2) {
+            if (st2 === 200 || st2 === 201) { cb && cb(true, clientUid); return; }
+            if (st2 === 409) {
+              // 并发竞争：再反查一次，以服务端为准
+              send('GET', base + '?auth_id=eq.' + encodeURIComponent(self._uid) + '&select=user_id&limit=1', null, function(st3, r3) {
+                var bound2 = (r3 && r3.length && r3[0].user_id) || clientUid;
+                try { localStorage.setItem('user_id', bound2); localStorage.setItem('sync_userId', bound2); } catch (e) {}
+                cb && cb(st3 === 200, bound2);
+              });
+              return;
+            }
+            cb && cb(false);
+          });
         });
-      });
+      };
+      tryGet(0);
     },
 
     token: function() { return this._legacy ? SUPABASE.KEY : this._tk; },
@@ -305,7 +389,12 @@ var SUPABASE = {
   _req: function(method, url, body, cb, retry, authRetry, isRpc) {
     retry = retry || 0;
     var self = this;
+    // v128审计: POST /messages 无幂等键，弱网自动重试会插入两条相同的消息/日记。
+    // 只对这类写请求关闭自动重试——宁可明确失败让用户重发，也不要悄悄产生重复。
+    var noAutoRetry = method === 'POST' && url.indexOf('/rest/v1/messages') > -1;
     this.AUTH.ensure(function(authErr) {
+      if (authErr === 'SESSION_EXPIRED') { cb(null, 'auth'); return; }
+      if (authErr === 'network') { cb(null, 'network'); return; }
       if (authErr && !self.AUTH.isLegacy()) { cb(null, 'auth'); return; }
       // legacy 模式：继续用 anon key 发请求（RLS 开启前 App 可用）
       var x = new XMLHttpRequest();
@@ -331,7 +420,7 @@ var SUPABASE = {
           var data = null;
           try { data = x.responseText ? JSON.parse(x.responseText) : null; } catch (e) { data = null; }
           cb(data, null);
-        } else if (retry < 2 && (x.status >= 500 || x.status === 429)) {
+        } else if (!noAutoRetry && retry < 2 && (x.status >= 500 || x.status === 429)) {
           // 只对服务端错误/限流重试；4xx（如密码错误、房间不存在）立即返回
           setTimeout(function() { self._req(method, url, body, cb, retry + 1, authRetry, isRpc); }, 1500);
         } else {
@@ -342,12 +431,12 @@ var SUPABASE = {
       };
       x.onerror = function() {
         if (done) return; done = true;
-        if (retry < 2) { setTimeout(function() { self._req(method, url, body, cb, retry + 1, authRetry, isRpc); }, 1500); }
+        if (!noAutoRetry && retry < 2) { setTimeout(function() { self._req(method, url, body, cb, retry + 1, authRetry, isRpc); }, 1500); }
         else { cb(null, 'network'); }
       };
       x.ontimeout = function() {
         if (done) return; done = true;
-        if (retry < 2) { setTimeout(function() { self._req(method, url, body, cb, retry + 1, authRetry, isRpc); }, 1500); }
+        if (!noAutoRetry && retry < 2) { setTimeout(function() { self._req(method, url, body, cb, retry + 1, authRetry, isRpc); }, 1500); }
         else { cb(null, 'timeout'); }
       };
       x.send(body);

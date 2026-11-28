@@ -23,12 +23,16 @@ var Sync = {
       // v117 修复：以前 link() 和下面的 get/post 是并发发出的，RLS 开启后
       // 若映射还没落库，current_client_uid() 返回 null → 读写被判越权。
       SUPABASE.AUTH.link(uid, function() {
-        SUPABASE.get('users', 'user_id=eq.' + encodeURIComponent(uid) + '&limit=1', function(rows) {
+        // v128审计修复: link() 反查到服务端映射时，会把 this.userId / localStorage
+        // 纠正成规范身份 bound。闭包里的旧 uid 可能已过期，后续查/建 users 行必须
+        // 用纠正后的身份，否则规范身份反而没有 users 行（昵称/头像读不到）。
+        var realUid = self.userId || uid;
+        SUPABASE.get('users', 'user_id=eq.' + encodeURIComponent(realUid) + '&limit=1', function(rows) {
           if (!rows || !rows.length) {
             // v128: 昵称取自己的资料（不是给 TA 的备注）；头像一并带上
             var nick = (typeof Profile !== 'undefined' && Profile.getName()) || '我';
             var av = (typeof Profile !== 'undefined' && Profile.getAvatar()) || '';
-            SUPABASE.post('users', { user_id: uid, nickname: nick, avatar: av }, function() {});
+            SUPABASE.post('users', { user_id: realUid, nickname: nick, avatar: av }, function() {});
           }
           cb();
         });
@@ -58,12 +62,16 @@ var Sync = {
     return code;
   },
 
-  // Switch to a new room — clear old messages only if room actually changed
+  // v128审计修复: 切换到新房间时必须清掉旧房间的对话态。
+  // 旧实现比较 this.roomId !== newRoomId，但所有调用点都先把 roomId 赋成新值再调用，
+  // 条件恒为 false，导致旧聊天/心情残留到新房间。这里改为无条件清理（调用点语义一致）。
   _switchRoom: function(newRoomId) {
-    if (this.roomId && this.roomId !== newRoomId) {
-      this.partnerMessages = [];
-      this.partnerMood = null;
-    }
+    this.partnerMessages = [];
+    this.partnerMood = null;
+    this.myMood = null;
+    this._members = null;
+    this._noPartnerHits = 0;
+    this._memberFails = 0;
   },
 
   // Create a new room (always fresh random code)
@@ -637,7 +645,11 @@ var seen = false;
           }
         }
         if (added > 0) {
-          self.partnerMessages.sort(function(a, b) { return new Date(a.createdAt) - new Date(b.createdAt); });
+          // v128审计修复: 原来按「升序」排序后直接 length=500，截掉的是尾部——
+          // 也就是最新的 500 条消息被丢弃，只留最旧的，翻一次历史就看不到最近对话。
+          // 改为降序截断（保留最新 500），与主轮询 _poll 的语义一致；
+          // renderTimeline 内部会自行排序，显示顺序不受影响。
+          self.partnerMessages.sort(function(a, b) { return new Date(b.createdAt) - new Date(a.createdAt); });
           if (self.partnerMessages.length > 500) self.partnerMessages.length = 500;
         }
       }
@@ -840,8 +852,18 @@ var seen = false;
   // 旧版默认只清本地、云端成员还在 → 「假退出」，这是自相矛盾的漏洞之一。
   leave: function(cb) {
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    if (this._beatTimer) { clearInterval(this._beatTimer); this._beatTimer = null; }
     var self = this;
+    var leavingRoomId = this.roomId;
+    // v128审计修复: 每次 leave 递增代次。createRoom 会先 leave() 旧房间再建新房间，
+    // 若旧 leave 的 RPC 回调或 4 秒兜底定时器晚于新房间建成才返回，原实现会因
+    // self.roomId 又变成非空而误清新房间状态 → 用户被静默踢出。
+    // 代次令牌保证：只有「仍是最后一次退出、且仍停在原房间」的清理才生效。
+    var gen = (this._leaveGen || 0) + 1;
+    this._leaveGen = gen;
     function clearLocal() {
+      if (self._leaveGen !== gen) return;
+      if (leavingRoomId && self.roomId && self.roomId !== leavingRoomId) return;
       localStorage.removeItem('sync_roomCode');
       localStorage.removeItem('sync_roomId');
       localStorage.removeItem('sync_partnerId');
@@ -849,6 +871,7 @@ var seen = false;
       // 保留 sync_partnerName / custom：备注是本地配置，重新连接后不该重置
       self.roomCode = null; self.roomId = null; self.partnerId = null; self.partnerName = null;
       self.partnerMood = null; self.myMood = null; self._members = null;
+      self.partnerMessages = [];   // v128审计: 退出房间即清本房间聊天缓存，避免串到下一间
       self._noPartnerHits = 0; self._memberFails = 0;
       cb && cb();
     }
